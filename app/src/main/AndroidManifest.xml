@@ -45,7 +45,10 @@
          own endpoints remain plain HTTP unless TLS is enabled in Settings. -->
     <!-- localeConfig populates the Android 13+ per-app language list. Older versions ignore
          it and use AppCompat's autoStoreLocales instead. -->
+    <!-- allowBackup is off: settings, the TLS certificate and the OpenTunnel identity must not
+         leave the phone through adb backup or cloud backup. -->
     <application
+        android:allowBackup="false"
         android:usesCleartextTraffic="true"
         android:localeConfig="@xml/locales_config"
         tools:ignore="UnusedAttribute"

@@ -466,10 +466,11 @@ class MainActivity : AppCompatActivity() {
     /**
      * The post-update full-screen intent must be allowed to show over the
      * keyguard and wake the screen; a normal launcher/notification launch
-     * must not. [RelaunchReceiver] sets the extra only on its own intents.
+     * must not. [RelaunchReceiver] adds a secret token to its own intents, which is checked here.
      */
     private fun applyRelaunchWindow(intent: Intent?) {
-        if (intent?.getBooleanExtra(RelaunchReceiver.EXTRA_RELAUNCH_AFTER_UPDATE, false) != true) {
+        // The extra alone is not enough: MainActivity is exported, so another app could set it.
+        if (!RelaunchReceiver.isTrustedRelaunch(this, intent)) {
             return
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {

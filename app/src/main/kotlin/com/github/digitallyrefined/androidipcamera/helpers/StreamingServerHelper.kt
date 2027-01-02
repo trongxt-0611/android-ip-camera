@@ -259,6 +259,19 @@ class StreamingServerHelper(
     private val MAX_AUTHENTICATED_CONNECTION_DURATION_MS = 24 * 60 * 60 * 1000L // 24 hours for authenticated users
     private val CONNECTION_READ_TIMEOUT_MS = 30 * 1000 // 30 seconds read timeout
     private val SOCKET_TIMEOUT_MS = 60_000 // 60 seconds socket timeout
+    /**
+     * Read timeout until the request line and headers are in, including the TLS handshake. An
+     * idle or trickling client is dropped after this instead of holding an IO thread for a minute.
+     */
+    private val HEADER_READ_TIMEOUT_MS = 10_000
+    /**
+     * Requests handled at the same time. Each one holds a Dispatchers.IO thread while it blocks
+     * on reads, so a flood of idle connections could otherwise starve the rest of the app.
+     */
+    private val MAX_CONCURRENT_CONNECTIONS = 32
+    private val connectionSlots = java.util.concurrent.Semaphore(MAX_CONCURRENT_CONNECTIONS)
+    @Volatile
+    private var lastConnectionLimitLogMs = 0L
     /** Short blocking-read timeout used to notice a streaming client's EOF promptly. */
     private val STREAM_READ_PROBE_TIMEOUT_MS = 5_000
     /** Disconnect streaming clients whose writes have not completed within this window. */
@@ -450,6 +463,29 @@ class StreamingServerHelper(
 
     private fun isRateLimited(clientIp: String): Boolean = authRateLimiter.isBlocked(clientIp)
 
+    /**
+     * Answers 403 and closes the socket when a state-changing request comes from another site,
+     * as judged by [RequestGuard.crossSiteRejection]. Returns true when the request was refused.
+     */
+    private fun rejectCrossSite(
+        headers: List<String>,
+        writer: PrintWriter,
+        outputStream: OutputStream,
+        socket: Socket,
+        httpMethod: String,
+        path: String,
+        clientIp: String,
+    ): Boolean {
+        val reason = RequestGuard.crossSiteRejection(headers) ?: return false
+        writeFixedResponse(
+            writer, outputStream, "403 Forbidden", "text/plain",
+            "Forbidden: cross-site request blocked.\r\n"
+        )
+        try { socket.close() } catch (_: Exception) {}
+        onLog("SECURITY: Blocked cross-site $httpMethod $path from $clientIp ($reason)")
+        return true
+    }
+
     private fun recordFailedAttempt(clientIp: String) {
         if (!authRateLimiter.recordFailure(clientIp)) return
         val blockMinutes = AuthRateLimiter.DEFAULT_BLOCK_DURATION_MS / (60 * 1000)
@@ -596,9 +632,29 @@ class StreamingServerHelper(
                           val socket = createdServerSocket.accept()
                           val clientIp = socket.inetAddress.hostAddress ?: "unknown"
 
+                          // Refuse connections beyond the cap instead of queueing them on IO threads.
+                          if (!connectionSlots.tryAcquire()) {
+                              try { socket.close() } catch (_: Exception) {}
+                              val nowMs = System.currentTimeMillis()
+                              if (nowMs - lastConnectionLimitLogMs >= CONNECTION_CLEANUP_INTERVAL_MS) {
+                                  lastConnectionLimitLogMs = nowMs
+                                  onLog("SECURITY: Connection limit ($MAX_CONCURRENT_CONNECTIONS) reached, refusing $clientIp")
+                              }
+                              continue
+                          }
+
                           // Handle each connection in a separate coroutine to avoid blocking the accept loop
-                          CoroutineScope(Dispatchers.IO).launch {
-                              handleClientConnection(socket, clientIp, generation)
+                          try {
+                              CoroutineScope(Dispatchers.IO).launch {
+                                  try {
+                                      handleClientConnection(socket, clientIp, generation)
+                                  } finally {
+                                      connectionSlots.release()
+                                  }
+                              }
+                          } catch (e: Exception) {
+                              connectionSlots.release()
+                              throw e
                           }
                       } catch (e: IOException) {
                           // Check if server socket was closed
@@ -644,7 +700,8 @@ class StreamingServerHelper(
             val writer = PrintWriter(outputStream, true)
 
             // Configure socket timeouts for security and faster detection of stalled clients
-            socket.soTimeout = SOCKET_TIMEOUT_MS
+            // Short timeout until the headers are in; raised to SOCKET_TIMEOUT_MS afterwards.
+            socket.soTimeout = HEADER_READ_TIMEOUT_MS
             socket.keepAlive = true
             try {
                 socket.tcpNoDelay = true
@@ -660,6 +717,10 @@ class StreamingServerHelper(
 
             // Read the request line (e.g., GET /video/mjpeg HTTP/1.1)
             val requestLine = reader.readLine() ?: return
+            if (requestLine.length > RequestGuard.MAX_HEADER_LINE_LENGTH) {
+                try { socket.close() } catch (_: Exception) {}
+                return
+            }
             val requestParts = requestLine.split(" ")
             if (requestParts.size < 2) return
             val httpMethod = requestParts[0].uppercase(Locale.US)
@@ -730,8 +791,19 @@ class StreamingServerHelper(
             var line: String?
             while (reader.readLine().also { line = it } != null) {
                 if (line.isNullOrEmpty()) break
-                headers.add(line)
+                if (headers.size >= RequestGuard.MAX_HEADER_LINES ||
+                    line!!.length > RequestGuard.MAX_HEADER_LINE_LENGTH
+                ) {
+                    writeFixedResponse(
+                        writer, outputStream, "431 Request Header Fields Too Large", null, ByteArray(0)
+                    )
+                    try { socket.close() } catch (_: Exception) {}
+                    return
+                }
+                headers.add(line!!)
             }
+            // Headers are in: streams and uploads keep the normal, longer timeout.
+            socket.soTimeout = SOCKET_TIMEOUT_MS
 
             // SECURITY: Require Basic Authentication header for all requests (when auth is enabled)
             // Parse headers in a robust, case-insensitive way (RFC 7230: header field names are case-insensitive)
@@ -757,6 +829,19 @@ class StreamingServerHelper(
                         "WWW-Authenticate: Basic realm=\"Android IP Camera\"\r\n"
                     )
                     socket.close()
+                    return
+                }
+
+                // A blocked IP is refused before its credentials are even compared. Checking only
+                // after a failed comparison let a blocked client keep guessing, because a correct
+                // guess was still accepted during the block.
+                if (isRateLimited(clientIp)) {
+                    writeFixedResponse(
+                        writer, outputStream, "429 Too Many Requests", null,
+                        ByteArray(0), "Retry-After: 30\r\n"
+                    )
+                    socket.close()
+                    Thread.sleep(100)
                     return
                 }
 
@@ -799,12 +884,12 @@ class StreamingServerHelper(
                     null
                 }
 
-                if (providedAuth == adminCredentials) {
+                if (RequestGuard.constantTimeEquals(providedAuth, adminCredentials)) {
                     isViewOnly = false
                 } else if (
                     viewOnlyCredentials != null &&
                     viewOnlyCredentials != adminCredentials &&
-                    providedAuth == viewOnlyCredentials
+                    RequestGuard.constantTimeEquals(providedAuth, viewOnlyCredentials)
                 ) {
                     isViewOnly = true
                 } else {
@@ -845,6 +930,15 @@ class StreamingServerHelper(
                 return
             }
 
+            // Block cross-site requests that change state (CSRF). POST/PUT/DELETE are checked here;
+            // the GET control routes (/control/start|stop and `?key=value`) are checked where they
+            // are handled below.
+            if (RequestGuard.isUnsafeMethod(httpMethod) &&
+                rejectCrossSite(headers, writer, outputStream, socket, httpMethod, path, clientIp)
+            ) {
+                return
+            }
+
             // Handle Control UI and Commands
             if (uri == "/" || uri == "") {
                 val htmlResponse = try {
@@ -864,7 +958,10 @@ class StreamingServerHelper(
                     htmlResponse
                 }
 
-                writeFixedResponse(writer, outputStream, "200 OK", "text/html; charset=utf-8", page)
+                writeFixedResponse(
+                    writer, outputStream, "200 OK", "text/html; charset=utf-8", page,
+                    RequestGuard.FRAME_DENY_HEADERS
+                )
                 try { socket.close() } catch (_: Exception) {}
                 return
             }
@@ -902,6 +999,11 @@ class StreamingServerHelper(
             // shutting the port would make /control/start unreachable and turning the camera back
             // on would need physical access. Only the media routes are refused.
             if (path.startsWith("/control/")) {
+                if (path != "/control/status" &&
+                    rejectCrossSite(headers, writer, outputStream, socket, httpMethod, path, clientIp)
+                ) {
+                    return
+                }
                 when (path) {
                     "/control/start" -> setStreamingEnabled(true)
                     "/control/stop" -> setStreamingEnabled(false)
@@ -1002,6 +1104,10 @@ class StreamingServerHelper(
             }
 
             if (uri.contains("?")) {
+                // Every `?key=value` request reaching this point writes settings.
+                if (rejectCrossSite(headers, writer, outputStream, socket, httpMethod, path, clientIp)) {
+                    return
+                }
                 val params = parseQueryParams(uri)
                 val ts = params["ts"]?.toLongOrNull() ?: 0L // for ordering; 0 = none
 

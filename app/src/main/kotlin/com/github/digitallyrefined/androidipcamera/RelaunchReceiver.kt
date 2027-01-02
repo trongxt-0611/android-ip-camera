@@ -12,6 +12,8 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
 import android.util.Log
+import java.security.MessageDigest
+import java.security.SecureRandom
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -61,6 +63,7 @@ class RelaunchReceiver : BroadcastReceiver() {
 
         val launch = Intent(context, MainActivity::class.java).apply {
             putExtra(EXTRA_RELAUNCH_AFTER_UPDATE, true)
+            putExtra(EXTRA_RELAUNCH_TOKEN, relaunchToken(context))
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP or
@@ -84,6 +87,56 @@ class RelaunchReceiver : BroadcastReceiver() {
         /** Marks the MainActivity launch as the post-update relaunch (over the keyguard). */
         const val EXTRA_RELAUNCH_AFTER_UPDATE =
             "com.github.digitallyrefined.androidipcamera.RELAUNCH_AFTER_UPDATE"
+
+        /**
+         * Secret that proves a relaunch intent was built by this app. MainActivity is exported (it
+         * is the launcher activity), so any app could send [EXTRA_RELAUNCH_AFTER_UPDATE] to show the
+         * camera preview over the lock screen. Only intents carrying the current token are trusted.
+         */
+        const val EXTRA_RELAUNCH_TOKEN =
+            "com.github.digitallyrefined.androidipcamera.RELAUNCH_TOKEN"
+
+        private const val TOKEN_PREFS = "relaunch_token"
+        private const val KEY_TOKEN = "token"
+        private const val KEY_ISSUED_AT = "issued_at"
+
+        /** How long a relaunch token stays valid; the post-update notification may wait a while. */
+        private const val TOKEN_TTL_MS = 24 * 60 * 60 * 1000L
+
+        /**
+         * The current relaunch token, creating one when none is valid. Stored in app-private
+         * preferences so it survives the process restart that follows an update.
+         */
+        @Synchronized
+        fun relaunchToken(context: Context): String {
+            val prefs = context.getSharedPreferences(TOKEN_PREFS, Context.MODE_PRIVATE)
+            val existing = prefs.getString(KEY_TOKEN, null)
+            val issuedAt = prefs.getLong(KEY_ISSUED_AT, 0L)
+            val now = System.currentTimeMillis()
+            if (existing != null && now >= issuedAt && now - issuedAt < TOKEN_TTL_MS) return existing
+            val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
+            val token = bytes.joinToString("") { "%02x".format(it) }
+            prefs.edit().putString(KEY_TOKEN, token).putLong(KEY_ISSUED_AT, now).apply()
+            return token
+        }
+
+        /**
+         * True only for a relaunch intent built by this app: it must carry the extra and the
+         * current, unexpired token. Anything else is treated as a normal launch.
+         */
+        fun isTrustedRelaunch(context: Context, intent: Intent?): Boolean {
+            if (intent?.getBooleanExtra(EXTRA_RELAUNCH_AFTER_UPDATE, false) != true) return false
+            val provided = intent.getStringExtra(EXTRA_RELAUNCH_TOKEN) ?: return false
+            val prefs = context.getSharedPreferences(TOKEN_PREFS, Context.MODE_PRIVATE)
+            val expected = prefs.getString(KEY_TOKEN, null) ?: return false
+            val issuedAt = prefs.getLong(KEY_ISSUED_AT, 0L)
+            val now = System.currentTimeMillis()
+            if (now < issuedAt || now - issuedAt >= TOKEN_TTL_MS) return false
+            return MessageDigest.isEqual(
+                provided.toByteArray(Charsets.UTF_8),
+                expected.toByteArray(Charsets.UTF_8)
+            )
+        }
 
         /**
          * Whether this install may use full-screen intents. Android 14+ denies
@@ -134,6 +187,7 @@ class RelaunchReceiver : BroadcastReceiver() {
                 NOTIFICATION_ID,
                 Intent(context, MainActivity::class.java).apply {
                     putExtra(EXTRA_RELAUNCH_AFTER_UPDATE, true)
+                    putExtra(EXTRA_RELAUNCH_TOKEN, relaunchToken(context))
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                         Intent.FLAG_ACTIVITY_CLEAR_TOP or
                         Intent.FLAG_ACTIVITY_SINGLE_TOP

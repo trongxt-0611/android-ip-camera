@@ -173,7 +173,7 @@ class FileManager(
         }
         writeFixedResponse(
             writer, outputStream, "200 OK", "text/html; charset=utf-8", page,
-            "Cache-Control: no-store\r\n"
+            "Cache-Control: no-store\r\n" + RequestGuard.FRAME_DENY_HEADERS
         )
     }
 

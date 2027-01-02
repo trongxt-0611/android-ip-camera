@@ -2730,10 +2730,24 @@
       document.addEventListener(type, resumeAudioOnGesture, { capture: true, passive: true });
     });
 
+    // Remember the delay per browser. Once the user has picked a value, switching between
+    // H.264 and MJPEG no longer replaces it with that mode's default.
+    const AV_DELAY_PREF_KEY = 'avSyncDelay';
+    let avDelaySaved = false;
+
     if (avDelay && avDelayVal) {
+      try {
+        const saved = parseFloat(localStorage.getItem(AV_DELAY_PREF_KEY));
+        if (saved >= Number(avDelay.min) && saved <= Number(avDelay.max)) {
+          avDelay.value = String(saved);
+          avDelaySaved = true;
+        }
+      } catch (_) { }
       avDelay.addEventListener('input', () => {
         avDelayVal.textContent = t('unit.secondsShort', { value: avDelay.value });
         videoDelayMs = Math.max(0, (parseFloat(avDelay.value) || 0) * 1000);
+        avDelaySaved = true;
+        try { localStorage.setItem(AV_DELAY_PREF_KEY, avDelay.value); } catch (_) { }
       });
       avDelayVal.textContent = t('unit.secondsShort', { value: avDelay.value });
       videoDelayMs = Math.max(0, (parseFloat(avDelay.value) || 0) * 1000);
@@ -5225,7 +5239,7 @@
       populateResolutions();
       updateStreamSummary();
 
-      if (avDelay && avDelayVal) {
+      if (avDelay && avDelayVal && !avDelaySaved) {
         const currentVal = avDelay.value;
         const prevDefault = mode === 'h264' ? '2.5' : '2.3';
         if (currentVal === prevDefault) {

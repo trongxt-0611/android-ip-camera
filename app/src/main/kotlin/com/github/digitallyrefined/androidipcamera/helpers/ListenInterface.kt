@@ -30,19 +30,36 @@ object ListenInterface {
 
     /**
      * Maps an arbitrary saved value to one of the selectable options. Interface names are kept as
-     * is; an assigned IP address is translated to its interface name so it follows DHCP changes;
-     * anything stale or invalid falls back to listening on all interfaces.
+     * is, even while the interface is down (for example `tun0` before Tailscale connects); an
+     * assigned IP address is translated to its interface name so it follows DHCP changes.
+     *
+     * A value that cannot be resolved right now is kept, never replaced with [DEFAULT]: widening
+     * the listener to all interfaces without telling the user would silently undo a restriction
+     * they chose. The servers then refuse to start until the interface is back.
      */
     fun normalize(raw: String): String {
         if (raw == DEFAULT) return DEFAULT
-        val namedInterface = runCatching { NetworkInterface.getByName(raw) }.getOrNull()
-        if (namedInterface != null && parse(raw) != null) return raw
-        val address = parse(raw) ?: return DEFAULT
+        if (!isIpLiteral(raw)) return raw
+        val address = parse(raw) ?: return raw
         if (address.isAnyLocalAddress) return DEFAULT
         val networkInterface =
-            runCatching { NetworkInterface.getByInetAddress(address) }.getOrNull() ?: return DEFAULT
+            runCatching { NetworkInterface.getByInetAddress(address) }.getOrNull() ?: return raw
         return networkInterface.name
     }
+
+    /** True for an IPv4 dotted quad or an IPv6 address, as opposed to an interface name. */
+    internal fun isIpLiteral(value: String): Boolean =
+        value.contains(':') || IPV4_LITERAL.matches(value)
+
+    private val IPV4_LITERAL = Regex("""\d{1,3}(\.\d{1,3}){3}""")
+
+    /**
+     * Returned by [resolve] when the chosen interface has no address. It is a documentation-only
+     * address (RFC 5737 TEST-NET-1) that is never assigned to a device, so every bind to it fails
+     * and [isAssigned] reports false, instead of the listener falling back to all interfaces.
+     */
+    private val UNAVAILABLE: InetAddress =
+        InetAddress.getByAddress("listen-interface-unavailable", byteArrayOf(192.toByte(), 0, 2, 1))
 
     /** Selectable options: all interfaces first, then every interface that currently has an address. */
     fun options(): List<Pair<String, String>> = buildList {
@@ -86,9 +103,16 @@ object ListenInterface {
         }
     }
 
-    /** Bind address for the servers, defaulting to all interfaces when the setting is invalid. */
-    fun resolve(context: Context): InetAddress =
-        parse(value(context)) ?: InetAddress.getByName(DEFAULT)
+    /**
+     * Bind address for the servers. When the chosen interface has no address right now, this
+     * returns an address that is never assigned, so binding fails loudly instead of listening on
+     * all interfaces.
+     */
+    fun resolve(context: Context): InetAddress {
+        val value = value(context)
+        if (value == DEFAULT) return InetAddress.getByName(DEFAULT)
+        return parse(value)?.takeIf(::isAssigned) ?: UNAVAILABLE
+    }
 
     /** True when [address] is a wildcard or is currently assigned to one of the device's interfaces. */
     fun isAssigned(address: InetAddress): Boolean =
@@ -135,6 +159,7 @@ object ListenInterface {
     /** Non-wildcard IPv4 address the servers are limited to, or null when listening on all. */
     fun specificIpv4(context: Context): String? {
         val address = resolve(context)
+        if (address === UNAVAILABLE) return null
         return (address as? Inet4Address)?.takeIf { !it.isAnyLocalAddress }?.hostAddress
     }
 }

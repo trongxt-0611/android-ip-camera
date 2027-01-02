@@ -21,7 +21,7 @@ object OpenTunnelConfig {
      */
     fun isEnabled(context: Context): Boolean =
         PreferenceManager.getDefaultSharedPreferences(context)
-            .getBoolean(PREF_ENABLED, true)
+            .getBoolean(PREF_ENABLED, false)
 
     fun apiUrl(context: Context): String {
         val raw = PreferenceManager.getDefaultSharedPreferences(context)

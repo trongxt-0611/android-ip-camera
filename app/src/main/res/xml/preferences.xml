@@ -69,7 +69,7 @@
             android:key="opentunnel_enabled"
             android:title="@string/pref_opentunnel_enable"
             android:summary="@string/pref_opentunnel_enable_summary"
-            android:defaultValue="true"
+            android:defaultValue="false"
             app:iconSpaceReserved="false" />
         <com.github.digitallyrefined.androidipcamera.activities.ReadOnlyEditTextPreference
             android:key="opentunnel_api_url"
